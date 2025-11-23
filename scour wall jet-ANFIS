@@ -1,0 +1,293 @@
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import StandardScaler
+from sklearn.metrics import mean_squared_error, r2_score, mean_absolute_error
+import skfuzzy as fuzz
+from skfuzzy import control as ctrl
+import warnings
+warnings.filterwarnings('ignore')
+
+class ANFIS_Scour_Predictor:
+    def __init__(self, n_mfs=3):
+        """
+        Initialize ANFIS predictor for scour depth prediction
+        
+        Parameters:
+        n_mfs (int): Number of membership functions for each input
+        """
+        self.n_mfs = n_mfs
+        self.scaler_X = StandardScaler()
+        self.scaler_y = StandardScaler()
+        self.model = None
+        self.antecedents = []
+        self.consequents = []
+        
+    def load_data(self, csv_file):
+        """
+        Load data from CSV file
+        """
+        try:
+            data = pd.read_csv(csv_file)
+            print(f"Data loaded successfully. Shape: {data.shape}")
+            print(f"Columns: {data.columns.tolist()}")
+            
+            # Separate features and target
+            X = data.iloc[:, :-1].values  # First 7 columns are features
+            y = data.iloc[:, -1].values   # Last column is label
+            
+            return X, y, data.columns.tolist()
+            
+        except Exception as e:
+            print(f"Error loading data: {e}")
+            return None, None, None
+    
+    def preprocess_data(self, X, y):
+        """
+        Preprocess the data
+        """
+        # Scale features
+        X_scaled = self.scaler_X.fit_transform(X)
+        
+        # Scale target
+        y_scaled = self.scaler_y.fit_transform(y.reshape(-1, 1)).flatten()
+        
+        return X_scaled, y_scaled
+    
+    def create_fuzzy_system(self, X_scaled, feature_names):
+        """
+        Create fuzzy system with membership functions
+        """
+        n_features = X_scaled.shape[1]
+        
+        # Create antecedents (input variables)
+        self.antecedents = []
+        for i in range(n_features):
+            # Get range for this feature
+            feature_min = X_scaled[:, i].min()
+            feature_max = X_scaled[:, i].max()
+            
+            # Create antecedent
+            antecedent = ctrl.Antecedent(np.arange(feature_min, feature_max, 
+                                                 (feature_max - feature_min) / 100), 
+                                       f'feature_{i}')
+            
+            # Create membership functions
+            mf_names = ['low', 'medium', 'high']
+            if self.n_mfs == 5:
+                mf_names = ['very_low', 'low', 'medium', 'high', 'very_high']
+            
+            # Automatically create membership functions
+            antecedent.automf(number=self.n_mfs, names=mf_names)
+            self.antecedents.append(antecedent)
+        
+        # Create consequent (output variable)
+        y_min = X_scaled.min()  # Using scaled range
+        y_max = X_scaled.max()
+        self.consequent = ctrl.Consequent(np.arange(y_min, y_max, (y_max - y_min) / 100), 
+                                        'scour_depth')
+        self.consequent.automf(number=self.n_mfs)
+        
+        return self.antecedents, self.consequent
+    
+    def create_rules(self, X_scaled, y_scaled):
+        """
+        Create fuzzy rules based on data patterns
+        """
+        rules = []
+        n_samples = min(100, X_scaled.shape[0])  # Use subset for rule generation
+        
+        for i in range(n_samples):
+            rule_conditions = []
+            
+            for j, antecedent in enumerate(self.antecedents):
+                # Find which membership function has highest value for this sample
+                mf_values = []
+                for mf_name in antecedent.terms:
+                    mf_value = fuzz.interp_membership(antecedent.universe, 
+                                                    antecedent[mf_name].mf, 
+                                                    X_scaled[i, j])
+                    mf_values.append((mf_name, mf_value))
+                
+                # Get the membership function with highest value
+                best_mf = max(mf_values, key=lambda x: x[1])
+                rule_conditions.append(antecedent[best_mf[0]])
+            
+            # Create rule
+            rule = ctrl.Rule(rule_conditions[0] & rule_conditions[1] & 
+                           rule_conditions[2] & rule_conditions[3] &
+                           rule_conditions[4] & rule_conditions[5] &
+                           rule_conditions[6], 
+                           self.consequent)
+            rules.append(rule)
+        
+        # Create control system
+        scour_ctrl = ctrl.ControlSystem(rules[:10])  # Limit to 10 rules for performance
+        self.model = ctrl.ControlSystemSimulation(scour_ctrl)
+        
+        return self.model
+    
+    def train(self, X_train, y_train, feature_names):
+        """
+        Train the ANFIS model
+        """
+        print("Training ANFIS model...")
+        
+        # Preprocess training data
+        X_train_scaled, y_train_scaled = self.preprocess_data(X_train, y_train)
+        
+        # Create fuzzy system
+        self.create_fuzzy_system(X_train_scaled, feature_names)
+        
+        # Create rules
+        self.create_rules(X_train_scaled, y_train_scaled)
+        
+        print("ANFIS model training completed!")
+    
+    def predict(self, X):
+        """
+        Make predictions
+        """
+        if self.model is None:
+            raise ValueError("Model not trained yet!")
+        
+        X_scaled = self.scaler_X.transform(X)
+        predictions = []
+        
+        for i in range(X_scaled.shape[0]):
+            try:
+                # Set input values
+                for j, antecedent in enumerate(self.antecedents):
+                    self.model.input[f'feature_{j}'] = X_scaled[i, j]
+                
+                # Compute output
+                self.model.compute()
+                predictions.append(self.model.output['scour_depth'])
+                
+            except Exception as e:
+                # If computation fails, use mean value
+                predictions.append(np.mean([antecedent.universe.mean() for antecedent in self.antecedents]))
+        
+        # Inverse transform predictions
+        predictions = np.array(predictions).reshape(-1, 1)
+        predictions_original = self.scaler_y.inverse_transform(predictions).flatten()
+        
+        return predictions_original
+    
+    def evaluate(self, X_test, y_test):
+        """
+        Evaluate model performance
+        """
+        predictions = self.predict(X_test)
+        
+        mse = mean_squared_error(y_test, predictions)
+        rmse = np.sqrt(mse)
+        mae = mean_absolute_error(y_test, predictions)
+        r2 = r2_score(y_test, predictions)
+        
+        print("\n" + "="*50)
+        print("MODEL EVALUATION RESULTS")
+        print("="*50)
+        print(f"Mean Squared Error (MSE): {mse:.4f}")
+        print(f"Root Mean Squared Error (RMSE): {rmse:.4f}")
+        print(f"Mean Absolute Error (MAE): {mae:.4f}")
+        print(f"R² Score: {r2:.4f}")
+        print("="*50)
+        
+        return {
+            'mse': mse,
+            'rmse': rmse,
+            'mae': mae,
+            'r2': r2,
+            'predictions': predictions
+        }
+
+def plot_results(y_true, y_pred, title="ANFIS Prediction Results"):
+    """
+    Plot actual vs predicted values
+    """
+    plt.figure(figsize=(12, 5))
+    
+    # Plot 1: Scatter plot
+    plt.subplot(1, 2, 1)
+    plt.scatter(y_true, y_pred, alpha=0.6, color='blue')
+    plt.plot([y_true.min(), y_true.max()], [y_true.min(), y_true.max()], 'r--', lw=2)
+    plt.xlabel('Actual Values')
+    plt.ylabel('Predicted Values')
+    plt.title(f'{title}\nScatter Plot')
+    plt.grid(True, alpha=0.3)
+    
+    # Plot 2: Line plot
+    plt.subplot(1, 2, 2)
+    indices = range(len(y_true))
+    plt.plot(indices, y_true, 'b-', label='Actual', alpha=0.7)
+    plt.plot(indices, y_pred, 'r--', label='Predicted', alpha=0.7)
+    plt.xlabel('Sample Index')
+    plt.ylabel('Scour Depth')
+    plt.title(f'{title}\nActual vs Predicted')
+    plt.legend()
+    plt.grid(True, alpha=0.3)
+    
+    plt.tight_layout()
+    plt.show()
+
+# Main execution
+if __name__ == "__main__":
+    # Initialize ANFIS predictor
+    anfis_predictor = ANFIS_Scour_Predictor(n_mfs=3)
+    
+    # Load data (replace 'scour.csv' with your actual file path)
+    try:
+        X, y, feature_names = anfis_predictor.load_data('scour.csv')
+        
+        if X is not None:
+            # Split data into train and test sets (70% train, 30% test)
+            X_train, X_test, y_train, y_test = train_test_split(
+                X, y, test_size=0.3, random_state=42
+            )
+            
+            print(f"Training set size: {X_train.shape[0]}")
+            print(f"Test set size: {X_test.shape[0]}")
+            
+            # Train the model
+            anfis_predictor.train(X_train, y_train, feature_names[:-1])  # Exclude label name
+            
+            # Evaluate the model
+            results = anfis_predictor.evaluate(X_test, y_test)
+            
+            # Plot results
+            plot_results(y_test, results['predictions'], 
+                        "ANFIS Scour Depth Prediction")
+            
+            # Print some sample predictions
+            print("\nSAMPLE PREDICTIONS:")
+            print("Actual\t\tPredicted\t\tError")
+            print("-" * 40)
+            for i in range(min(10, len(y_test))):
+                actual = y_test[i]
+                predicted = results['predictions'][i]
+                error = abs(actual - predicted)
+                print(f"{actual:.4f}\t\t{predicted:.4f}\t\t{error:.4f}")
+                
+        else:
+            print("Failed to load data. Please check the file path and format.")
+            
+    except FileNotFoundError:
+        print("File 'scour.csv' not found. Please ensure the file exists in the current directory.")
+        print("Creating sample data structure for demonstration...")
+        
+        # Create sample data structure
+        sample_data = pd.DataFrame({
+            'feature_1': np.random.normal(0, 1, 100),
+            'feature_2': np.random.normal(0, 1, 100),
+            'feature_3': np.random.normal(0, 1, 100),
+            'feature_4': np.random.normal(0, 1, 100),
+            'feature_5': np.random.normal(0, 1, 100),
+            'feature_6': np.random.normal(0, 1, 100),
+            'feature_7': np.random.normal(0, 1, 100),
+            'scour_depth': np.random.normal(5, 2, 100)  # Target variable
+        })
+        
+        sample_data.to_csv('scour_sample.csv', index=False)
+        print("Sample data file 'scour_sample.csv' created for testing.")
